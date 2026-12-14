@@ -1,0 +1,43 @@
+name: Publish signed builds
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/releases.yml', 'channel.json']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  releases:
+    if: github.ref == 'refs/heads/main' && github.repository == 'SpidiBoostMods/Veyra'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the signed catalog and JAR checksums
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs'), crypto = require('node:crypto');
+          const { data, sig } = JSON.parse(fs.readFileSync('channel.json'));
+          const key = crypto.createPublicKey({type:'spki', format:'der', key:Buffer.from('MCowBQYDK2VwAyEA0Wl2i535PPHM8cr+aDQed1YvY/tI1ca0mIEfKwRiAxI=', 'base64')});
+          if (!crypto.verify(null,Buffer.from('Veyra:channel:2|'+data),key,Buffer.from(sig,'base64url'))) throw Error('Invalid signature');
+          const catalog = JSON.parse(Buffer.from(data,'base64url'));
+          for (const {version,hash,note} of catalog.versions.reverse()) {
+            if (!/^[0-9]+[.][0-9]+[.][0-9]+$/.test(version)) throw Error('Invalid version');
+            const jar = 'releases/Veyra_v'+version+'.jar';
+            if (crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex') !== hash) throw Error(jar);
+            fs.writeFileSync('notes-'+version, note+'\n\nMinecraft 1.21.4 · Fabric · Java 21\n\nSHA-256 `'+hash+'`\n');
+            fs.appendFileSync('versions',version+'\n');
+          }
+          NODE
+      - name: Attach verified JARs to new releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while read -r version; do
+            if gh release view "v$version" >/dev/null 2>&1; then continue; fi
+            gh release create "v$version" "releases/Veyra_v$version.jar" --target "$GITHUB_SHA" --title "Veyra v$version" --notes-file "notes-$version"
+          done < versions
