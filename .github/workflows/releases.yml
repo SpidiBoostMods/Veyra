@@ -39,5 +39,5 @@ jobs:
         run: |
           while read -r version; do
             if gh release view "v$version" >/dev/null 2>&1; then continue; fi
-            gh release create "v$version" "releases/Veyra_v$version.jar" --target "$GITHUB_SHA" --title "Veyra v$version" --notes-file "notes-$version"
+            gh release create "v$version" --prerelease --latest=false "releases/Veyra_v$version.jar" --target "$GITHUB_SHA" --title "Veyra v$version" --notes-file "notes-$version"
           done < versions
