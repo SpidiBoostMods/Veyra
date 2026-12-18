@@ -1,43 +1,341 @@
-name: Publish signed builds
+name: Sync public Veyra
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/releases.yml', 'channel.json']
+    paths: ['.github/workflows/releases.yml']
+  schedule:
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only check the selected build
+        type: boolean
+        default: true
 permissions:
   contents: read
+concurrency:
+  group: veyra-public-main
+  cancel-in-progress: false
 jobs:
-  releases:
-    if: github.ref == 'refs/heads/main' && github.repository == 'SpidiBoostMods/Veyra'
+  sync:
+    if: github.repository == 'SpidiBoostMods/Veyra' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Verify the signed catalog and JAR checksums
-        run: |
-          node <<'NODE'
-          const fs = require('node:fs'), crypto = require('node:crypto');
-          const { data, sig } = JSON.parse(fs.readFileSync('channel.json'));
-          const key = crypto.createPublicKey({type:'spki', format:'der', key:Buffer.from('MCowBQYDK2VwAyEA0Wl2i535PPHM8cr+aDQed1YvY/tI1ca0mIEfKwRiAxI=', 'base64')});
-          if (!crypto.verify(null,Buffer.from('Veyra:channel:2|'+data),key,Buffer.from(sig,'base64url'))) throw Error('Invalid signature');
-          const catalog = JSON.parse(Buffer.from(data,'base64url'));
-          for (const {version,hash,note} of catalog.versions.reverse()) {
-            if (!/^[0-9]+[.][0-9]+[.][0-9]+$/.test(version)) throw Error('Invalid version');
-            const jar = 'releases/Veyra_v'+version+'.jar';
-            if (crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex') !== hash) throw Error(jar);
-            fs.writeFileSync('notes-'+version, note+'\n\nMinecraft 1.21.4 · Fabric · Java 21\n\nSHA-256 `'+hash+'`\n');
-            fs.appendFileSync('versions',version+'\n');
-          }
-          NODE
-      - name: Attach verified JARs to new releases
+      - name: Check the public selection and reconcile GitHub
         env:
           GH_TOKEN: ${{ github.token }}
+          APPLY: ${{ github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
+        shell: bash
         run: |
-          while read -r version; do
-            if gh release view "v$version" >/dev/null 2>&1; then continue; fi
-            gh release create "v$version" --prerelease --latest=false "releases/Veyra_v$version.jar" --target "$GITHUB_SHA" --title "Veyra v$version" --notes-file "notes-$version"
-          done < versions
+          python3 -I - <<'PY'
+          import base64, hashlib, io, json, os, re, subprocess, tempfile, time, urllib.request, zipfile
+          from pathlib import Path
+
+          repo = 'SpidiBoostMods/Veyra'
+          origin = 'https://veyra-staff.spidiboost.chatgpt.site/v2/public'
+          response = base64.b64decode('MCowBQYDK2VwAyEAN8WEDP6a+0bk+3QNyvqnngp8m1k7t0/vzixB7DhajJ8=')
+          issuer = base64.b64decode('MCowBQYDK2VwAyEA0Wl2i535PPHM8cr+aDQed1YvY/tI1ca0mIEfKwRiAxI=')
+          maximum = 8 * 1024 * 1024
+          semver = r'(?:0|[1-9][0-9]{0,3})(?:[.](?:0|[1-9][0-9]{0,3})){2}'
+          jarpath = 'releases/Veyra_v(' + semver + r')[.]jar'
+          requested = os.environ.get('APPLY') == 'true'
+          apply = False
+
+          def check(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def fetch(url, limit, method='GET', data=None, headers=None):
+              req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+              req.add_header('Cache-Control', 'no-cache')
+              req.add_header('User-Agent', 'Veyra-Public')
+              with urllib.request.build_opener(NoRedirect).open(req, timeout=22) as r:
+                  body = r.read(limit+1)
+                  check(r.status in (200, 201) and len(body) <= limit, 'Unexpected HTTP response')
+                  return body
+
+          def github(path, method='GET', payload=None):
+              check(method == 'GET' or apply, 'Dry run')
+              upload = isinstance(payload, bytes)
+              url = ('https://uploads.github.com' if upload else 'https://api.github.com') + '/repos/' + repo + '/' + path
+              data = payload if upload or payload is None else json.dumps(payload).encode()
+              return json.loads(fetch(url, 12*1024*1024, method, data, {
+                  'Authorization':'Bearer ' + os.environ['GH_TOKEN'],
+                  'Accept':'application/vnd.github+json', 'X-GitHub-Api-Version':'2022-11-28',
+                  'Content-Type':'application/java-archive' if upload else 'application/json'}))
+
+          def verify(key, message, sig):
+              check(len(sig) == 64, 'Invalid signature size')
+              with tempfile.TemporaryDirectory() as root:
+                  for name, buf in [('pub',key), ('data',message), ('sig',sig)]:
+                      Path(root, name).write_bytes(buf)
+                  subprocess.run(['openssl','pkeyutl','-verify','-rawin','-pubin','-keyform','DER',
+                                  '-inkey','pub','-in','data','-sigfile','sig'], cwd=root, check=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={'PATH':'/usr/bin:/bin'})
+
+          def signed(raw, domain, key):
+              obj = json.loads(raw)
+              data, sig = obj['data'], obj['sig']
+              check(re.fullmatch('[a-zA-Z0-9_-]+',data) and re.fullmatch('[a-zA-Z0-9_-]{86}',sig), 'Invalid envelope')
+              verify(key, (domain+data).encode(), base64.urlsafe_b64decode(sig+'=='))
+              return json.loads(base64.urlsafe_b64decode(data+'==='))
+
+          def selection():
+              record = signed(fetch(origin,4096), 'Veyra:public:1|',response)
+              v, digest, note, stamp = (record[x] for x in ('version','hash','note','issued'))
+              check(type(stamp) is int and -15000 <= time.time()*1000-stamp <= 60000, 'Stale selection')
+              check(re.fullmatch(semver,v) and re.fullmatch('[0-9a-f]{64}',digest), 'Bad selection')
+              check(len(note) <= 160 and (not note or all(
+                  re.fullmatch(r'\[[~+\-]\] [^<>@\x00-\x1f]+',line) for line in note.split('\n'))), 'Invalid notes')
+              return v,digest,note,stamp,record.get('sync') is True
+
+          def verify_jar(raw, version, digest):
+              check(len(raw) <= maximum and hashlib.sha256(raw).hexdigest() == digest, 'JAR hash mismatch')
+              seal = 'META-INF/veyra.ed25519'
+              with zipfile.ZipFile(io.BytesIO(raw)) as jar:
+                  items = jar.infolist()
+                  check(len(items) <= 4096 and len(set(jar.namelist())) == len(items), 'Invalid archive index')
+                  check(sum(item.file_size for item in items) <= 64*1024*1024, 'Archive too large')
+                  parts = [b'veyra:release:1\n']
+                  for item in sorted(items,key=lambda item:item.filename):
+                      name = item.filename
+                      check(item.orig_filename == name and re.fullmatch(r'[A-Za-z0-9_.$/-]+',name) and
+                            not name.startswith('/') and '..' not in name and item.file_size <= maximum, 'Invalid JAR entry')
+                      if item.is_dir():
+                          check(item.file_size == 0, 'Invalid JAR directory')
+                          continue
+                      check(not re.search(r'[.](java|der|pem|key|vkey|ts|env|js|html|map)$|mapping[.]txt',name,re.I), 'Unexpected file')
+                      buf = jar.read(item)
+                      check(not re.search(rb'V[AY]-[a-zA-Z0-9_-]{43}|github_pat_|gh[pousr]_[A-Za-z0-9]{28}|BEGIN (?:RSA )?PRIVATE KEY',buf),
+                            'Unexpected credentials')
+                      if name != seal:
+                          parts.extend([len(name).to_bytes(2,'big'),name.encode(),hashlib.sha256(buf).digest()])
+                  verify(issuer,b''.join(parts),jar.read(seal))
+                  meta = json.loads(jar.read('fabric.mod.json'))
+                  check(jar.read('issuer.pub') == issuer and jar.read('response.pub') == response, 'Wrong trust anchors')
+                  check(meta['id'] == 'veyra' and meta['version'] == version and meta['depends']['minecraft'] == '1.21.4',
+                        'Wrong build metadata')
+
+          def blob_id(raw):
+              return hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+
+          def read_blob(entry, limit):
+              # Recursive trees carry blob metadata. Fetch the content by immutable SHA.
+              check(entry['type']=='blob' and entry['mode']=='100644' and entry.get('size',0) <= limit, 'Unexpected file')
+              obj = github('git/blobs/'+entry['sha'])
+              check(obj['encoding']=='base64' and obj['sha']==entry['sha'] and
+                    obj['size']==entry.get('size',obj['size']) and obj['size']<=limit, 'Wrong blob metadata')
+              raw = base64.b64decode(''.join(obj['content'].split()),validate=True)
+              check(len(raw) == obj['size'] and blob_id(raw) == entry['sha'], 'Wrong blob')
+              return raw
+
+          def documentation(entry, v):
+              link = f'[Скачать Veyra {v}](https://github.com/{repo}/releases/download/v{v}/Veyra_v{v}.jar)'
+              if entry:
+                  old = read_blob(entry,65536)
+                  if hashlib.sha256(old).hexdigest() != "283dad00b82907a036687bd0bae1c97f518c580ed8db76638663a4081d619bc0":
+                      # Subsequent runs own a single line. Preserve player documentation edits.
+                      pattern = r'(?m)^\[Скачать Veyra '+semver+r'\]\(https://github[.]com/'+repo+r'/releases/download/v'+semver+r'/Veyra_v'+semver+r'[.]jar\)\r?$'
+                      doc,count = re.subn(pattern,link,old.decode())
+                      check(count==1 and '## Сборки' not in doc, 'Unexpected README, review before migration')
+                      return doc.encode()
+              return f"""# Veyra
+
+          Клиентский мод для команды модерации · Minecraft 1.21.4
+
+          {link}
+
+          ## Установка
+
+          1. Установите Java 21, Fabric Loader 0.16.10 или новее и Fabric API для 1.21.4.
+          2. Закройте Minecraft. Замените старый файл Veyra в папке `mods`. Оставьте только одну версию.
+          3. Войдите в мир, нажмите правый Shift и вставьте выданный ключ в окне активации. Ключ действует до отзыва. При первой активации ключ закрепляется за устройством.
+
+          ## Управление
+
+          Правый Shift открывает меню, F8 ставит макросы на паузу и возобновляет их. Откройте Ml.Moder или Moder и включите CDViewer. Обе вкладки меняют один переключатель. Число в кружке показывает, сколько функций включено в разделе. Выбор темы, макросы и включённые функции записываются в текущий конфиг.
+
+          CDViewer показывает время над участниками PvP и вверху экрана для своего игрока. Удар с подтверждённой потерей здоровья или поглощения запускает 30 секунд для обоих игроков. При новом попадании отсчёт начинается заново. Расчёт зависит от пакетов сервера. Там, где сервер скрывает урон или здоровье, таймер может пропустить удар. Отсчёт служит ориентиром, при проверке сверяйтесь с сервером.
+
+          В редакторе макросов можно выбрать подсказку клавишей Tab или мышью.
+
+          ## Команды
+
+          По умолчанию команды начинаются с точки. `.help` показывает список, а `.help gps` подскажет аргументы. Для активации удобнее вставить ключ в меню. Можно также использовать `.key <ключ>`. Команда `.prefix !` меняет префикс. Символ `/` доступен только при отсутствии конфликтов с Minecraft и Fabric. При конфликте на другом сервере используйте точку.
+
+          | Задача | Примеры |
+          | --- | --- |
+          | Скопировать текущий конфиг, загрузить его или посмотреть список | `.cfg save Staff` · `.cfg load Staff` · `.config list` |
+          | Создать макрос, приостановить все или посмотреть номера | `.macro add H /spawn` · `.macro pause` · `.macro list` |
+          | Выключить или удалить первый макрос | `.macro toggle 1` · `.macro remove 1` |
+          | Назначить клавишу, посмотреть или снять назначение | `.bind CDViewer G` · `.binds` · `.unbind CDViewer` |
+          | Выбрать тему, скопировать её код или вставить из буфера | `.theme set Iris` · `.theme export Iris` · `.theme import` |
+          | Проверить задержку и оценить частоту тиков по данным сервера | `.ping` · `.tps` |
+          | Управлять друзьями в текущем конфиге | `.friend add Nick` · `.friend rem Nick` · `.friend remove Nick` · `.friend list` · `.friend clear` |
+          | Создать метку здесь или по координатам | `.gps here Портал` · `.gps add 125 70 -340 База` |
+          | Посмотреть метки, скрыть или удалить первую | `.gps list` · `.gps toggle 1` · `.gps remove 1` |
+
+          Вкладка **GPS** позволяет изменить название, значок и координаты точки. Метки видны сквозь препятствия в своём измерении. Стрелка у края экрана показывает направление на точку за кадром. По прибытии метка остаётся. Чтобы разделить метки разных серверов, создайте отдельные конфиги.
+
+          В разделе **Темы** откройте редактор своей темы. Выберите цвет на палитре или вставьте HEX. Добавляйте цвета кнопкой «+» до четырёх включительно. При переименовании темы обновятся все конфиги, в которых она выбрана.
+
+          ### Резервные копии
+
+          Дождитесь статуса «Сохранено в облаке». После переустановки активируйте тот же ключ и нажмите «Восстановить из облака» в «Темах» или «Конфигах». Обе вкладки восстанавливают весь набор. Локальные данные сохраняются в отдельной папке, восстановленные макросы приостановлены до нажатия F8. Не записывайте пароли в макросах.
+
+          ## Обновления
+
+          При запуске и примерно раз в минуту мод проверяет доступ и назначенную версию. Подписанная сборка скачивается в папку модов. Вспомогательный процесс ждёт обычного выхода из игры и заменяет файл.
+
+          © SpidiBoost
+          """.encode()
+
+
+          def plan(entries, files):
+              edits = {}
+              for name, item in entries.items():
+                  if name in files or re.fullmatch(jarpath,name):
+                      check(item['type']=='blob' and item['mode']=='100644', 'Unexpected file mode')
+                  previous = re.fullmatch(jarpath,name)
+                  if previous and name not in files:
+                      raw = read_blob(item,maximum)
+                      verify_jar(raw,previous[1],hashlib.sha256(raw).hexdigest())
+                      edits[name] = None
+                  if name == 'channel.json':
+                      # Remove only the original signed Veyra catalog, never a foreign file.
+                      old = signed(read_blob(item,95000), 'Veyra:channel:2|',issuer)
+                      check(type(old['versions']) is list and old['sequence'] > 0, 'Unknown catalog')
+                      edits[name] = None
+              for name, raw in files.items():
+                  entry = entries.get(name)
+                  if entry and entry['sha'] == blob_id(raw):
+                      continue
+                  if entry:
+                      if name == 'SHA256SUMS':
+                          lines = read_blob(entry,65536).decode().splitlines()
+                          check(all(re.fullmatch('[a-f0-9]{64}  '+jarpath,line) for line in lines), 'Unknown checksums')
+                      elif name != 'README.md':
+                          raise ValueError('A different build already exists for this version')
+                  edits[name] = raw
+              return edits
+
+          def releases(tag):
+              selected, prior = None, []
+              for page in range(1,11):
+                  rows = github('releases?per_page=100&page='+str(page))
+                  for r in rows:
+                      t = r['tag_name']
+                      if not re.fullmatch('v'+semver,t):
+                          continue
+                      assets = r['assets']
+                      if t == tag:
+                          check(not selected, 'Multiple releases for selected tag')
+                          selected = r
+                      elif not r['draft'] and any(a['name']=='Veyra_'+t+'.jar' for a in assets):
+                          check(len(assets)==1 and not r.get('immutable') and r['name']=='Veyra '+t,
+                                'Cannot hide previous release safely')
+                          prior.append(r)
+                  if len(rows) < 100:
+                      return selected, prior
+              raise ValueError('Too many releases')
+
+          def asset_ok(a, name, size, digest):
+              return (a['name']==name and a['state']=='uploaded' and a['size']==size and
+                      a.get('digest')=='sha256:'+digest)
+
+          def main():
+              global apply
+              apply = False
+              initial = selection()
+              v, digest, note, issued, authorized = initial
+              tag, filename = 'v'+v, 'Veyra_v'+v+'.jar'
+              path = 'releases/'+filename
+              body = (note.replace('\n','  \n')+'\n\n' if note else '')+'Minecraft 1.21.4 · Fabric · Java 21\n\nSHA-256 `'+digest+'`'
+              head = os.environ['GITHUB_SHA']
+              def current():
+                  nonlocal issued
+                  check(github('git/ref/heads/main')['object']['sha'] == head, 'Main changed')
+                  now = selection()
+                  check(now[:3] == initial[:3] and now[3] >= issued and now[4] == authorized, 'Selection changed')
+                  issued = now[3]
+
+              parent = github('git/commits/'+head)['tree']['sha']
+              tree = github('git/trees/'+parent+'?recursive=1')
+              check(not tree['truncated'], 'Incomplete tree')
+              entries = {e['path']:e for e in tree['tree']}
+              raw = fetch(origin+'/'+filename, maximum)
+              verify_jar(raw,v,digest)
+              edits = plan(entries, {path:raw, 'README.md':documentation(entries.get('README.md'),v), 'SHA256SUMS':(digest+'  '+path+'\n').encode()})
+              release, prior = releases(tag)
+              if release:
+                  check(release['name']=='Veyra '+tag, 'Tag occupied by another release')
+                  assets = release['assets']
+                  check((len(assets) == 1 and asset_ok(assets[0],filename,len(raw),digest)) or
+                        (not assets and release['draft']), 'Unexpected release assets')
+              update = (not release or release['draft'] or release['prerelease'] or (release['body'] or '').strip().replace('\r\n','\n') != body
+                        or bool(prior))
+              check(not (update and release and release.get('immutable')), 'Immutable release')
+              current()
+              print('Public build',v,'verified. File changes:',len(edits),'previous releases:',len(prior))
+              if not requested or not authorized:
+                  print('Dry run. No GitHub writes.')
+                  return
+              if not (edits or update):
+                  return
+              apply = True
+              if edits:
+                  changes = []
+                  for name, content in edits.items():
+                      sha = None
+                      if content is not None:
+                          sha = github('git/blobs','POST',{'encoding':'base64','content':base64.b64encode(content).decode()})['sha']
+                          check(sha == blob_id(content), 'Upload mismatch')
+                      changes.append({'path':name,'mode':'100644','type':'blob','sha':sha})
+                  root = github('git/trees','POST',{'base_tree':parent,'tree':changes})['sha']
+                  commit = github('git/commits','POST',{'tree':root,'parents':[head],'message':'Veyra '+v})['sha']
+                  current()
+                  github('git/refs/heads/main','PATCH',{'sha':commit,'force':False})
+                  head = commit
+              if not release:
+                  current()
+                  release = github('releases','POST',{'tag_name':tag,'name':'Veyra '+tag,'target_commitish':head,'draft':True})
+              endpoint = 'releases/'+str(release['id'])
+              if not release['assets']:
+                  current()
+                  asset = github(endpoint+'/assets?name='+filename,'POST',raw)
+                  check(asset_ok(asset,filename,len(raw),digest), 'Release upload mismatch')
+              if update:
+                  current()
+                  target = github(endpoint)
+                  check(target['tag_name']==tag and target['name']=='Veyra '+tag and len(target['assets'])==1 and
+                        asset_ok(target['assets'][0],filename,len(raw),digest), 'Selected release changed')
+                  fields = {'draft':False,'prerelease':False,'make_latest':'true','name':'Veyra '+tag,'body':body}
+                  if target['draft']:
+                      fields.update(tag_name=tag,target_commitish=head)
+                  published = github(endpoint,'PATCH',fields)
+                  check(not published['draft'] and published['tag_name']==tag and len(published['assets'])==1 and
+                        asset_ok(published['assets'][0],filename,len(raw),digest), 'Release not available')
+              for old in prior:
+                  current()
+                  endpoint = 'releases/'+str(old['id'])
+                  actual = github(endpoint)
+                  check(actual['tag_name']==old['tag_name'] and len(actual['assets'])==1 and
+                        all(actual['assets'][0].get(k)==old['assets'][0].get(k) for k in ('id','name','digest')),
+                        'Previous release changed')
+                  hidden = github(endpoint,'PATCH',{'draft':True})
+                  check(hidden['draft'], 'Failed to unpublish a previous release')
+              current()
+              selected, leftover = releases(tag)
+              check(selected and not selected['draft'] and not selected['prerelease'] and not leftover and
+                    len(selected['assets'])==1 and asset_ok(selected['assets'][0],filename,len(raw),digest), 'Incomplete sync')
+
+          if __name__ == '__main__':
+              main()
+          PY
