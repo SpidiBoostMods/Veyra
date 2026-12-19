@@ -2,7 +2,7 @@
 
 Клиентский мод для команды модерации · Minecraft 1.21.4
 
-[Скачать Veyra 0.5.3](https://github.com/SpidiBoostMods/Veyra/releases/download/v0.5.3/Veyra_v0.5.3.jar)
+[Скачать Veyra 0.5.4](https://github.com/SpidiBoostMods/Veyra/releases/download/v0.5.4/Veyra_v0.5.4.jar)
 
 ## Установка
 
